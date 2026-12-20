@@ -1,0 +1,1 @@
+g = terrain(2, 2, 1.0, res=8, heightmap="grad.hdr")

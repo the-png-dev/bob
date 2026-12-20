@@ -1,0 +1,5 @@
+# Relief solide construit depuis une image de hauteur (height.hdr, généré par make_assets.py).
+hills = terrain(2.4, 1.8, 0.58, res=150, heightmap="height.hdr", falloff=0.07) | mat("alpine", snow=0.42, scale=1.2)
+world(physical=2.5, sun=(-0.55, -0.45, 0.5))
+camera((2.5, -3.3, 1.65), (0, 0, 0.16), fov=37)
+render(size=(1024, 576), spp=64, tonemap="agx", exposure=-0.2)

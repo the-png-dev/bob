@@ -24,6 +24,24 @@ line](#how-to-use-it). If you want to support future work on Bob,
 
 ![Bob against Sculta and Blender](bench/results/figures/summary.png)
 
+## Extensions in this fork
+
+This fork tracks upstream `main` and adds the following (details: [EXTENSIONS.md](EXTENSIONS.md)):
+
+- **Mesh import:** `load("file.obj|.stl|.glb")` — OBJ, STL and GLB (nodes/TRS, embedded buffer) usable with booleans, transforms, `deform` and materials.
+- **Image-based relief:** `terrain(..., heightmap="h.hdr")`, `displace(amount, texture="h.hdr", axis=normal|x|y|z)` and `tessellate(levels)` (linear subdivision).
+- **Texture frame and maps:** `mat(..., tex_at=, tex_rot=)` for moved/rotated parts; `metal_tex=`, `emit_tex=`, `alpha_tex=`.
+- **Textured GLB export:** `TEXCOORD_0` UVs and embedded sRGB PNG `baseColorTexture`.
+- **Unverified rustc build:** `cd tools/rustc-harness && ./build.sh` (macOS/Linux, ~10 s, no Rattle bootstrap). Tests: `cd extension-tests && BOB=../tools/rustc-harness/bob python3 run_tests.py`.
+
+Showcase renders: [import + deform](docs/extensions/import_deform.png),
+[heightmap terrain](docs/extensions/heightmap.png), [deformations](docs/extensions/deform.png),
+[texture frame](docs/extensions/texframe.png), [textured GLB source](docs/extensions/textured.png),
+[extra maps](docs/extensions/extra_maps.png).
+
+These are unverified local extensions: the rustc harness does not run Rattle's proofs, and a
+Rattle build of the fork needs permission annotations and proofs updated.
+
 ## How to use it
 
 You don't need to learn Bob. Your agent does.
@@ -260,6 +278,14 @@ ln -s /path/to/rattle third_party/rattle   # a checkout of anthropics/rattle, wi
 bazel build //:bob                         # optimized, proofs skipped
 bazel build //:bob_with_symbols            # with function names, for profilers
 bazel build //:bob_proved                  # proves the kernel's contracts and the whole program safe
+```
+
+Without a Rattle compiler at hand, `tools/rustc-harness/` builds the same `src/*.rt` with rustc
+(macOS or Linux, about 10 s). It is an **unverified** development build for this fork: see
+[tools/rustc-harness/README.md](tools/rustc-harness/README.md).
+
+```sh
+cd tools/rustc-harness && ./build.sh       # builds ./bob and target/release/bob
 ```
 
 ## License

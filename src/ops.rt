@@ -1710,3 +1710,206 @@ fn root(p: &mut Vec<usize>, mut x: usize) -> usize {
     }
     x
 }
+
+/// Subdivision linéaire (sans lissage) : chaque face est découpée en quads par son centre
+/// et les milieux d'arêtes. Utile avant `bend`/`twist`/`displace` pour densifier le maillage
+/// sans arrondir la forme.
+pub fn subdivide_linear(m: &Mesh, levels: usize) -> Mesh {
+    let mut cur = m.clone();
+    let mut l = 0;
+    while l < levels {
+        cur = subdivide_linear_once(&cur);
+        l += 1;
+    }
+    cur
+}
+
+#[inline(never)]
+fn subdivide_linear_once(m: &Mesh) -> Mesh {
+    let nv = m.verts.len();
+    let mut list: Vec<(u32, u32, usize)> = Vec::new();
+    let mut fi = 0;
+    while fi < m.faces.len() {
+        let f = &m.faces[fi];
+        let k = f.len();
+        let mut i = 0;
+        while i < k {
+            let a = f[i];
+            let b = f[(i + 1) % k];
+            list.push(if a < b { (a, b, fi) } else { (b, a, fi) });
+            i += 1;
+        }
+        fi += 1;
+    }
+    {
+        let mut ks: Vec<u64> = Vec::with_capacity(list.len());
+        for x in &list {
+            ks.push(pkey(x.0, x.1));
+        }
+        let ord = sort_order(&ks);
+        let mut s = Vec::with_capacity(list.len());
+        for i in &ord {
+            s.push((*list.at(*i)));
+        }
+        list = s;
+    }
+    let mut ekeys: Vec<(u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < list.len() {
+        let (a, b, _) = list[i];
+        ekeys.push((a, b));
+        i += 1;
+        while i < list.len() && list[i].0 == a && list[i].1 == b {
+            i += 1;
+        }
+    }
+    let mut fpts: Vec<V3> = Vec::with_capacity(m.faces.len());
+    for f in &m.faces {
+        let mut c = V3::zero();
+        for i in f {
+            c = c.add(*m.verts.at(*i as usize));
+        }
+        fpts.push(c.mul(1.0 / rl(f.len() as f64)));
+    }
+    let mut epts: Vec<V3> = Vec::with_capacity(ekeys.len());
+    let mut e = 0;
+    while e < ekeys.len() {
+        let (a, b) = (*ekeys.at(e));
+        let pa = *m.verts.at(a as usize);
+        let pb = *m.verts.at(b as usize);
+        epts.push(pa.add(pb).mul(rl(0.5)));
+        e += 1;
+    }
+    let mut out = Mesh::new();
+    out.mat = m.mat.clone();
+    out.smooth = m.smooth;
+    let mut i = 0;
+    while i < nv {
+        out.add_vert(*m.verts.at(i));
+        i += 1;
+    }
+    let fbase = out.verts.len().u32();
+    for p in &fpts {
+        out.add_vert(*p);
+    }
+    let ebase = out.verts.len().u32();
+    for p in &epts {
+        out.add_vert(*p);
+    }
+    let find_edge = |a: u32, b: u32| -> u32 {
+        let key = if a < b { (a, b) } else { (b, a) };
+        let mut lo = 0usize;
+        let mut hi = ekeys.len();
+        while lo < hi {
+            let mid = (lo.plus(hi)) / 2;
+            if (*ekeys.at(mid)) < key {
+                lo = mid.plus(1);
+            } else {
+                hi = mid;
+            }
+        }
+        lo.u32()
+    };
+    let mut fi = 0;
+    while fi < m.faces.len() {
+        let f = &m.faces[fi];
+        let k = f.len();
+        let mut i = 0;
+        while i < k {
+            let prev = f[(i + k - 1) % k];
+            let cur = f[i];
+            let next = f[(i + 1) % k];
+            let e_prev = ebase.plus(find_edge(prev, cur));
+            let e_next = ebase.plus(find_edge(cur, next));
+            out.faces.push(vec![cur, e_next, fbase.plus(fi.u32()), e_prev]);
+            i += 1;
+        }
+        fi += 1;
+    }
+    out
+}
+
+/// `displace(part, amount, data, w, h, axis)` : déplace chaque sommet le long de son
+/// normale (axis="normal") ou d'un axe, de `amount` fois la hauteur (0..1) lue dans
+/// l'image, projetée sur la boîte englobante de la pièce.
+pub fn displace(m: &Mesh, amount: Real, data: &Vec<Real>, w: usize, h: usize, axis: &str) -> Mesh {
+    let mut out = m.clone();
+    if amount == rl(0.0) || m.verts.is_empty() || w == 0 || h == 0 {
+        return out;
+    }
+    let (lo, hi) = m.bbox();
+    let dx = fmax(hi.x - lo.x, rl(1e-12));
+    let dy = fmax(hi.y - lo.y, rl(1e-12));
+    let dz = fmax(hi.z - lo.z, rl(1e-12));
+    // Normales de sommet pondérées par la surface (Newell non normalisée).
+    let nv = m.verts.len();
+    let mut acc: Vec<V3> = Vec::with_capacity(nv);
+    let mut i = 0;
+    while i < nv {
+        acc.push(V3::zero());
+        i += 1;
+    }
+    for f in &m.faces {
+        let k = f.len();
+        if k < 3 {
+            continue;
+        }
+        let mut n = V3::zero();
+        let mut j = 0;
+        while j < k {
+            let a = *m.verts.at((*f.at(j)) as usize);
+            let b = *m.verts.at((*f.at((j + 1) % k)) as usize);
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+            j += 1;
+        }
+        for idx in f {
+            let ii = *idx as usize;
+            (*acc.at_mut(ii)) = (*acc.at(ii)).add(n);
+        }
+    }
+    let mut i = 0;
+    while i < nv {
+        let p = out.verts[i];
+        let n = (*acc.at(i)).norm();
+        let k = if axis == "x" {
+            0usize
+        } else if axis == "y" {
+            1usize
+        } else if axis == "z" {
+            2usize
+        } else {
+            let ax = n.x.abs();
+            let ay = n.y.abs();
+            let az = n.z.abs();
+            if az >= ax && az >= ay {
+                2
+            } else if ax >= ay {
+                0
+            } else {
+                1
+            }
+        };
+        let (u, v) = if k == 2 {
+            ((p.x - lo.x) / dx, (p.y - lo.y) / dy)
+        } else if k == 0 {
+            ((p.y - lo.y) / dy, (p.z - lo.z) / dz)
+        } else {
+            ((p.x - lo.x) / dx, (p.z - lo.z) / dz)
+        };
+        let val = height_sample(data, w, h, u, v);
+        let d = if axis == "normal" {
+            n
+        } else if k == 0 {
+            vf(1.0, 0.0, 0.0)
+        } else if k == 1 {
+            vf(0.0, 1.0, 0.0)
+        } else {
+            vf(0.0, 0.0, 1.0)
+        };
+        out.verts[i] = p.add(d.mul(amount * val));
+        i += 1;
+    }
+    out
+}

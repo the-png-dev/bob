@@ -227,6 +227,39 @@ impl Piece for Jf {
 }
 
 /// glTF 2.0 binary, Y-up as the spec requires (our Z-up is rotated).
+/// sRGB 8 bits d'une valeur linéaire (pour les textures embarquées dans le GLB).
+fn srgb8(v: Real) -> u8 {
+    let c = clamp(v, rl(0.0), rl(1.0)).get();
+    let s = if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0 + 0.5) as u8
+}
+
+/// Inverse du repère texture (même transformation que render.rt::photo).
+fn tex_inv(m: &Material, v: V3) -> V3 {
+    let r = Mat::euler_deg(m.tex_rot);
+    let k = &r.m;
+    v3(
+        k[0] * v.x + k[4] * v.y + k[8] * v.z,
+        k[1] * v.x + k[5] * v.y + k[9] * v.z,
+        k[2] * v.x + k[6] * v.y + k[10] * v.z,
+    )
+}
+
+/// Coordonnées UV glTF équivalentes à la projection triplanaire de Bob.
+fn triplanar_uv(m: &Material, iw: usize, ih: usize, p: V3, fnorm: V3) -> (Real, Real) {
+    let q = tex_inv(m, p.sub(m.tex_at));
+    let nq = tex_inv(m, fnorm);
+    let (ax, ay, az) = (nq.x.abs(), nq.y.abs(), nq.z.abs());
+    let (u, v) = if az >= ax && az >= ay {
+        (q.x / m.tscale, q.y / m.tscale)
+    } else if ax >= ay {
+        (q.y / m.tscale, q.z / m.tscale)
+    } else {
+        (q.x / m.tscale, q.z / m.tscale)
+    };
+    (u, rl(1.0) - v * rl(iw as f64) / rl(ih as f64))
+}
+
 pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
     let mut bin: Vec<u8> = Vec::new();
     let mut meshes = String::new();
@@ -239,6 +272,14 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
     let mut n_view = 0;
     let mut pi = 0;
     let mut ext_used: Vec<&str> = Vec::new();
+    let empty_imgs: Vec<Img> = Vec::new();
+    let images: &Vec<Img> = match scene {
+        Some(sc) => &sc.images,
+        None => &empty_imgs,
+    };
+    let mut used_tex: Vec<u8> = Vec::new();
+    let mut images_json = String::new();
+    let mut textures_json = String::new();
     for (name, m) in parts {
         let sh = shade(m);
         let (lo, hi) = (
@@ -262,16 +303,88 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
             push_f32(&mut bin, q.z);
         }
         let len_n = bin.len().minus(off_n);
+        // UV (projection triplanaire convertie en UV glTF).
+        let (tw, th) = if m.mat.ti[0] > 0 && (m.mat.ti[0] as usize) <= images.len() {
+            let im = images.at((m.mat.ti[0] as usize) - 1);
+            (im.w, im.h)
+        } else {
+            (1usize, 1usize)
+        };
+        let off_uv = bin.len();
+        {
+            let ntri = sh.pos.len() / 3;
+            let mut k = 0usize;
+            while k < ntri {
+                let a = sh.pos[k * 3];
+                let b = sh.pos[k * 3 + 1];
+                let c = sh.pos[k * 3 + 2];
+                let fnorm = b.sub(a).cross(c.sub(a)).norm();
+                let mut j = 0;
+                while j < 3 {
+                    let p = sh.pos[k * 3 + j];
+                    let (u, v) = triplanar_uv(&m.mat, tw, th, p, fnorm);
+                    push_f32(&mut bin, u);
+                    push_f32(&mut bin, v);
+                    j += 1;
+                }
+                k += 1;
+            }
+        }
+        let len_uv = bin.len().minus(off_uv);
         let off_i = bin.len();
         for i in &sh.idx {
             push_u32(&mut bin, *i);
         }
         let len_i = bin.len().minus(off_i);
         put!(views, Sep);
-        put!(views, "{\"buffer\":0,\"byteOffset\":", off_p, ",\"byteLength\":", len_p, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_n, ",\"byteLength\":", len_n, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_i, ",\"byteLength\":", len_i, ",\"target\":34963}");
+        put!(views, "{\"buffer\":0,\"byteOffset\":", off_p, ",\"byteLength\":", len_p, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_n, ",\"byteLength\":", len_n, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_uv, ",\"byteLength\":", len_uv, ",\"target\":34962},{\"buffer\":0,\"byteOffset\":", off_i, ",\"byteLength\":", len_i, ",\"target\":34963}");
         put!(accessors, Sep);
-        put!(accessors, "{\"bufferView\":", n_view, ",\"componentType\":5126,\"count\":", sh.pos.len(), ",\"type\":\"VEC3\",\"min\":[", Jf(lo.x), ',', Jf(lo.y), ',', Jf(lo.z), "],\"max\":[", Jf(hi.x), ',', Jf(hi.y), ',', Jf(hi.z), "]},{\"bufferView\":", n_view.plus(1), ",\"componentType\":5126,\"count\":", sh.nrm.len(), ",\"type\":\"VEC3\"},{\"bufferView\":", n_view.plus(2), ",\"componentType\":5125,\"count\":", sh.idx.len(), ",\"type\":\"SCALAR\"}");
+        put!(accessors, "{\"bufferView\":", n_view, ",\"componentType\":5126,\"count\":", sh.pos.len(), ",\"type\":\"VEC3\",\"min\":[", Jf(lo.x), ',', Jf(lo.y), ',', Jf(lo.z), "],\"max\":[", Jf(hi.x), ',', Jf(hi.y), ',', Jf(hi.z), "]},{\"bufferView\":", n_view.plus(1), ",\"componentType\":5126,\"count\":", sh.nrm.len(), ",\"type\":\"VEC3\"},{\"bufferView\":", n_view.plus(2), ",\"componentType\":5126,\"count\":", sh.pos.len(), ",\"type\":\"VEC2\"},{\"bufferView\":", n_view.plus(3), ",\"componentType\":5125,\"count\":", sh.idx.len(), ",\"type\":\"SCALAR\"}");
         let mt = &m.mat;
+        // Texture couleur de base : PNG embarqué dans le chunk binaire.
+        let mut tex_index: Option<usize> = None;
+        let mut extra_view = 0usize;
+        if mt.ti[0] > 0 && !images.is_empty() && (mt.ti[0] as usize) <= images.len() {
+            let key = mt.ti[0];
+            let mut found = usize::MAX;
+            let mut q = 0usize;
+            while q < used_tex.len() {
+                if used_tex[q] == key {
+                    found = q;
+                    break;
+                }
+                q += 1;
+            }
+            if found == usize::MAX {
+                let im = &images[(key as usize) - 1];
+                let mut rgb: Vec<u8> = Vec::with_capacity(im.w.times(im.h).times(3));
+                for p in &im.px {
+                    rgb.push(srgb8(p.x));
+                    rgb.push(srgb8(p.y));
+                    rgb.push(srgb8(p.z));
+                }
+                let pbytes = png(im.w, im.h, 3, &rgb);
+                while bin.len() % 4 != 0 {
+                    bin.push(0);
+                }
+                let off = bin.len();
+                for b in &pbytes {
+                    bin.push(*b);
+                }
+                let len = bin.len().minus(off);
+                put!(views, Sep);
+                put!(views, "{\"buffer\":0,\"byteOffset\":", off, ",\"byteLength\":", len, '}');
+                let vidx = n_view.plus(4);
+                put!(images_json, Sep);
+                put!(images_json, "{\"bufferView\":", vidx, ",\"mimeType\":\"image/png\"}");
+                put!(textures_json, Sep);
+                put!(textures_json, "{\"source\":", used_tex.len(), ",\"sampler\":0}");
+                used_tex.push(key);
+                found = used_tex.len().minus(1);
+                extra_view = 1;
+            }
+            tex_index = Some(found);
+        }
         let mut ext = String::new();
         if mt.emission_strength != rl(1.0) && mt.emissive.max_comp() > rl(0.0) {
             put!(ext, "\"KHR_materials_emissive_strength\":{\"emissiveStrength\":", Jf(mt.emission_strength), '}');
@@ -304,7 +417,11 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         put!(materials, Sep);
         // A viewer without Bob's procedural shaders gets the pattern's mean color.
         let base = if mt.shader.is_empty() { mt.color } else { mt.color.add(mt.color2).mul(rl(0.5)) };
-        put!(materials, "{\"name\":", Quoted(&mt.name, false), ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[", Jf(base.x), ',', Jf(base.y), ',', Jf(base.z), ',', Jf(mt.alpha), "],\"metallicFactor\":", Jf(mt.metallic), ",\"roughnessFactor\":", Jf(mt.roughness), "},\"emissiveFactor\":[", Jf(clamp(mt.emissive.x, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.y, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.z, rl(0.0), rl(1.0))), ']', if mt.alpha < rl(1.0) { ",\"alphaMode\":\"BLEND\"" } else { "" });
+        let mut pbr_tex = String::new();
+        if let Some(tindex) = tex_index {
+            put!(pbr_tex, ",\"baseColorTexture\":{\"index\":", tindex, '}');
+        }
+        put!(materials, "{\"name\":", Quoted(&mt.name, false), ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[", Jf(base.x), ',', Jf(base.y), ',', Jf(base.z), ',', Jf(mt.alpha), "],\"metallicFactor\":", Jf(mt.metallic), ",\"roughnessFactor\":", Jf(mt.roughness), pbr_tex, "},\"emissiveFactor\":[", Jf(clamp(mt.emissive.x, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.y, rl(0.0), rl(1.0))), ',', Jf(clamp(mt.emissive.z, rl(0.0), rl(1.0))), ']', if mt.alpha < rl(1.0) { ",\"alphaMode\":\"BLEND\"" } else { "" });
         if !ext.is_empty() {
             put!(materials, ",\"extensions\":{", ext, '}');
         }
@@ -313,13 +430,13 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         }
         put!(materials, '}');
         put!(meshes, Sep);
-        put!(meshes, "{\"name\":", Quoted(name, false), ",\"primitives\":[{\"attributes\":{\"POSITION\":", n_acc, ",\"NORMAL\":", n_acc.plus(1), "},\"indices\":", n_acc.plus(2), ",\"material\":", pi, "}]}");
+        put!(meshes, "{\"name\":", Quoted(name, false), ",\"primitives\":[{\"attributes\":{\"POSITION\":", n_acc, ",\"NORMAL\":", n_acc.plus(1), ",\"TEXCOORD_0\":", n_acc.plus(2), "},\"indices\":", n_acc.plus(3), ",\"material\":", pi, "}]}");
         put!(nodes, Sep);
         put!(nodes, "{\"name\":", Quoted(name, false), ",\"mesh\":", pi, '}');
         put!(node_ids, Sep);
         put!(node_ids, pi);
-        n_acc = n_acc.plus(3);
-        n_view = n_view.plus(3);
+        n_acc = n_acc.plus(4);
+        n_view = n_view.plus(4).plus(extra_view);
         pi = pi.plus(1);
     }
     // Lights and camera.
@@ -389,6 +506,9 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, scene: Option<&Scene>) -> Vec<u8> {
         put!(json, "\"extensionsUsed\":[", ext_list, "],");
     }
     put!(json, cams, "\"scene\":0,\"scenes\":[{\"nodes\":[", node_ids, "]}],\"nodes\":[", nodes, "],\"meshes\":[", meshes, "],\"materials\":[", materials, "],\"accessors\":[", accessors, "],\"bufferViews\":[", views, "],\"buffers\":[{\"byteLength\":", bin.len(), "}]");
+    if !images_json.is_empty() {
+        put!(json, ",\"images\":[", images_json, "],\"textures\":[", textures_json, "],\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":10497,\"wrapT\":10497}]");
+    }
     if !lights_json.is_empty() {
         put!(json, ",\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[", lights_json, "]}}");
     }

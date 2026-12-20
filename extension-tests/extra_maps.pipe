@@ -1,0 +1,9 @@
+# Maps métal/émission en plus des maps couleur/rugosité/bump.
+smooth(40)
+ball = sphere(0.35, segs=64, rings=32, at=(-0.35, 0, 0.35)) | mat(color=(0.9, 0.65, 0.35), metallic=1, roughness=0.25, metal_tex="mask.hdr", tscale=0.8)
+lamp = box(0.5, 0.5, 0.04, at=(0.4, 0, 0.04)) | mat(color=(0.05, 0.05, 0.05), roughness=0.5, emissive=(1.0, 0.35, 0.1), emission=3, emit_tex="mask.hdr", tscale=0.6)
+ground(color=(0.18, 0.18, 0.2), roughness=0.6)
+world(color=(0.05, 0.055, 0.06), strength=1)
+light("area", at=(-0.8, -1.2, 1.2), look=(0, 0, 0.2), size=0.8, power=60)
+camera((0.4, -1.5, 0.8), (0, 0, 0.22), fov=38)
+render(size=(800, 450), spp=48, tonemap="agx")

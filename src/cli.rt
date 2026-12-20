@@ -332,6 +332,10 @@ fn numbered(path: &str, k: usize) -> String {
 /// the environment.
 #[unconfined]
 fn load_images(sc: &mut Scene) -> Result<(), String> {
+    if sc.images_loaded {
+        return Ok(());
+    }
+    sc.images_loaded = true;
     sc.tex.push(st(&sc.world.hdri));
     for f in &sc.tex {
         if !f.is_empty() {
@@ -520,6 +524,9 @@ fn cmd_eval(o: &Opts) -> Result<(), String> {
         }
         return Err(String::new());
     }
+    if !it.scene.tex.is_empty() && o.outs.iter().any(|p| ends_with_ci(p, ".glb")) {
+        load_images(&mut it.scene)?;
+    }
     let sc = &it.scene;
     let n = if o.frames > 0 { o.frames } else { sc.render.frames.to_usize() };
     let fps = if o.fps > 0 { o.fps } else { sc.render.fps.to_usize() };
@@ -632,9 +639,24 @@ fn wide_f32(bits: u32) -> f64 {
     if x.is_nan() { 0.0 } else { x as f64 }
 }
 
+/// Reads a grayscale heightmap from a Radiance .hdr picture (luminance 0..1).
 #[unconfined]
-fn load_mesh(path: &str) -> Result<Mesh, String> {
+pub fn load_gray(path: &str) -> Result<(usize, usize, Vec<Real>), String> {
     let data = std::fs::read(path).map_err(|e| read_failed(path, &e))?;
+    let (w, h, px) = decode_hdr(&data).ok_or_else(|| cat!("can't read the heightmap ", path, " (Radiance .hdr)"))?;
+    let mut out: Vec<Real> = Vec::with_capacity(px.len());
+    for p in &px {
+        out.push((*p).lum());
+    }
+    Ok((w, h, out))
+}
+
+#[unconfined]
+pub fn load_mesh(path: &str) -> Result<Mesh, String> {
+    let data = std::fs::read(path).map_err(|e| read_failed(path, &e))?;
+    if ends_with_ci(path, ".glb") {
+        return crate::gltf::load(&data);
+    }
     let mut m = Mesh::new();
     if is_stl(path) {
         if data.len() >= 84 && !data.starts_with(b"solid") || (data.len() >= 84 && 84 + 50 * read_u32(&data, 80) as usize == data.len()) {

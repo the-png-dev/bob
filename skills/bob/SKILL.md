@@ -74,3 +74,15 @@ Bob writes Y-up glTF with metallic-roughness materials, so three.js
 (`new GLTFLoader().load('s.glb', g => scene.add(g.scene))`) and Blender read it directly. For
 Blender, `tools/blender/bob_import.py` imports a `--scene` GLB or a `.pipe` with Bob's shaders
 rebuilt as node materials.
+
+## Fork extensions
+
+This fork adds (see `EXTENSIONS.md`):
+
+- `load("f.obj|.stl|.glb")` imports a mesh (takes `at=`, `rot=`, `z0=`, works with booleans and `deform`).
+- `terrain(sx, sy, h, heightmap="h.hdr", res=, falloff=)` builds a solid relief from a grayscale
+  `.hdr` image (top of image = +y); `tessellate(n)` linearly subdivides a part and
+  `displace(amount, texture="h.hdr", axis=normal|x|y|z)` pushes its vertices by the heightmap.
+- `mat(..., tex_at=(x,y,z), tex_rot=(rx,ry,rz))` places/orients the photo texture so it follows
+  moved or rotated parts; `metal_tex=`, `emit_tex=`, `alpha_tex=` add maps.
+- GLB export writes `TEXCOORD_0` and embeds the colour texture as PNG `baseColorTexture`.

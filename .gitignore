@@ -15,3 +15,10 @@ examples/textures/*.hdr
 
 # Equal-time comparison outputs
 docs/render_compare/equal_time/out/
+
+# fork extensions
+tools/rustc-harness/src/
+tools/rustc-harness/target/
+tools/rustc-harness/bob
+extension-tests/out/
+!extension-tests/synth_node.glb

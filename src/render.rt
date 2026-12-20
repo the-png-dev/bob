@@ -768,8 +768,26 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
     if m.fx.y > rl(0.0) {
         (base, rough, nn) = wear(m.fx.y, pw.sub(tex.0), fp, base, rough, nn);
     }
-    if m.ti != [0; 3] {
+    let mut alpha = m.alpha;
+    if m.ti != [0; 6] {
         (base, rough, nn) = photo(m, imgs, pw, nn, base, rough);
+        if m.ti[3] > 0 {
+            let tp = tex_inv(m, pw.sub(m.tex_at));
+            let tn = tex_inv(m, nn);
+            let sm = tri(imgs, (*m.ti.at(3)) as usize, tp, V3::zero(), tn, m.tscale).lum();
+            metallic = clamp(metallic * sm, rl(0.0), rl(1.0));
+        }
+        if m.ti[4] > 0 {
+            let tp = tex_inv(m, pw.sub(m.tex_at));
+            let tn = tex_inv(m, nn);
+            emit = emit.hadamard(tri(imgs, (*m.ti.at(4)) as usize, tp, V3::zero(), tn, m.tscale));
+        }
+        if m.ti[5] > 0 {
+            let tp = tex_inv(m, pw.sub(m.tex_at));
+            let tn = tex_inv(m, nn);
+            let sm = tri(imgs, (*m.ti.at(5)) as usize, tp, V3::zero(), tn, m.tscale).lum();
+            alpha = clamp(alpha * sm, rl(0.0), rl(1.0));
+        }
     }
     (
         Mat {
@@ -781,7 +799,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             clearcoat: clamp(m.clearcoat, rl(0.0), rl(1.0)),
             sheen: clamp(m.sheen, rl(0.0), rl(1.0)),
             emit,
-            alpha: clamp(m.alpha, rl(0.0), rl(1.0)),
+            alpha: clamp(alpha, rl(0.0), rl(1.0)),
             cc_a: rl(0.0025),
             edge: m.edge,
             asp: if m.aniso <= rl(0.0) { rl(1.0) } else { (1.0 - 0.9 * clamp(m.aniso, rl(0.0), rl(1.0))).sqrt() },
@@ -794,8 +812,20 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
 /// Photo textures on material m at world point p with normal n: colour times `color`,
 /// roughness, and heights one texel apart along the two tangents tilting the normal.
 #[inline(never)]
+fn tex_inv(m: &Material, v: V3) -> V3 {
+    let r = crate::math::Mat::euler_deg(m.tex_rot);
+    let k = &r.m;
+    v3(
+        k[0] * v.x + k[4] * v.y + k[8] * v.z,
+        k[1] * v.x + k[5] * v.y + k[9] * v.z,
+        k[2] * v.x + k[6] * v.y + k[10] * v.z,
+    )
+}
+
 fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real) -> (V3, Real, V3) {
-    let t = |k: usize, off: V3| tri(imgs, (*m.ti.at(k)) as usize, p, off, n, m.tscale);
+    let tp = tex_inv(m, p.sub(m.tex_at));
+    let tn = tex_inv(m, n);
+    let t = |k: usize, off: V3| tri(imgs, (*m.ti.at(k)) as usize, tp, tex_inv(m, off), tn, m.tscale);
     let mut r = (base, rough, n);
     if m.ti[0] > 0 {
         r.0 = t(0, V3::zero()).hadamard(m.color);

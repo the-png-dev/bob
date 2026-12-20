@@ -55,7 +55,10 @@ pub struct Material {
     /// `Scene::tex` (0 = none), boxed onto the surface in world space in tiles `tscale` metres
     /// wide.
     pub tscale: Real,
-    pub ti: [u8; 3],
+    pub ti: [u8; 6],
+    /// Repère de la texture photo : origine `tex_at`, rotation `tex_rot` (Euler XYZ, degrés).
+    pub tex_at: V3,
+    pub tex_rot: V3,
     /// Subsurface scattering: weight 0..1 of the random walk that replaces the diffuse lobe,
     /// mean free path per channel in metres, and colour (zero = `color`).
     pub sss: Real,
@@ -93,6 +96,8 @@ impl Clone for Material {
             aniso: self.aniso,
             tscale: self.tscale,
             ti: self.ti,
+            tex_at: self.tex_at,
+            tex_rot: self.tex_rot,
             sss: self.sss,
             sss_radius: self.sss_radius,
             sss_color: self.sss_color,
@@ -188,7 +193,9 @@ impl Material {
             edge: V3::zero(),
             aniso: rl(0.0),
             tscale: rl(1.0),
-            ti: [0; 3],
+            ti: [0; 6],
+            tex_at: V3::zero(),
+            tex_rot: V3::zero(),
             sss: rl(0.0),
             sss_radius: vf(0.003, 0.0015, 0.001),
             sss_color: V3::zero(),
@@ -730,6 +737,117 @@ pub fn smooth_step(a: Real, b: Real, x: Real) -> Real {
 /// relief to flat ground at the edges; `flat` = (x, y, r) carves a shallow basin. Built as
 /// rows along y, each a closed loop (the profile, then two base corners), joined by quads.
 #[inline(never)]
+/// Échantillonne une image de hauteur (0..1) en coordonnées normalisées : `u` de gauche à
+/// droite, `v` du bas (0) vers le haut (1). Le haut de l'image correspond à v = 1.
+pub fn height_sample(data: &Vec<Real>, w: usize, h: usize, u: Real, v: Real) -> Real {
+    if w == 0 || h == 0 || data.is_empty() {
+        return rl(0.0);
+    }
+    let cu = clamp(u, rl(0.0), rl(1.0)) * rl((w - 1) as f64);
+    let cv = (rl(1.0) - clamp(v, rl(0.0), rl(1.0))) * rl((h - 1) as f64);
+    let x0 = cu.floor().to_usize().min(w - 1);
+    let y0 = cv.floor().to_usize().min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = cu - rl(x0 as f64);
+    let fy = cv - rl(y0 as f64);
+    let a = (*data.at(y0 * w + x0)) * (1.0 - fx) + (*data.at(y0 * w + x1)) * fx;
+    let b = (*data.at(y1 * w + x0)) * (1.0 - fx) + (*data.at(y1 * w + x1)) * fx;
+    a * (1.0 - fy) + b * fy
+}
+
+/// Relief solide construit à partir d'une image de hauteur (niveaux de gris 0..1),
+/// échantillonnée sur une grille `res` et refermée par des jupes et un fond plat.
+pub fn make_terrain_heightmap(sx: Real, sy: Real, height: Real, res: usize, data: &Vec<Real>, iw: usize, ih: usize, falloff: Real, flat: V3) -> Mesh {
+    let long = fmax(sx, sy);
+    let nx = fmax(rl(2.0), (rl(res as f64) * sx / long).round()).to_usize();
+    let ny = fmax(rl(2.0), (rl(res as f64) * sy / long).round()).to_usize();
+    let mut m = Mesh::new();
+    let mut j = 0;
+    while j <= ny {
+        let v = rl(j as f64) / rl(ny as f64);
+        let y = sy * (v - 0.5);
+        let mut i = 0;
+        while i <= nx {
+            let u = rl(i as f64) / rl(nx as f64);
+            let x = sx * (u - 0.5);
+            let mut h = clamp(height_sample(data, iw, ih, u, v), rl(0.0), rl(1.0)) * height;
+            if falloff > rl(0.0) {
+                let d = fmin(sx * 0.5 - x.abs(), sy * 0.5 - y.abs()) / fmax(falloff * long, rl(1e-12));
+                h = h * smooth_step(rl(0.0), rl(1.0), d);
+            }
+            if flat.z > rl(0.0) {
+                let d = v3(x - flat.x, y - flat.y, rl(0.0)).len() / flat.z;
+                h = h * smooth_step(rl(0.55), rl(1.0), d);
+            }
+            m.add_vert(v3(x, y, h));
+            i += 1;
+        }
+        j += 1;
+    }
+    // Grille du dessus (quads orientés +z).
+    let w = nx + 1;
+    let mut j = 0;
+    while j < ny {
+        let mut i = 0;
+        while i < nx {
+            let a = (j * w + i) as u32;
+            let b = (j * w + i + 1) as u32;
+            let c = ((j + 1) * w + i + 1) as u32;
+            let d = ((j + 1) * w + i) as u32;
+            m.faces.push(vec![a, b, c, d]);
+            i += 1;
+        }
+        j += 1;
+    }
+    // Contour dans le sens anti-horaire vu de dessus.
+    let mut per: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i <= nx {
+        per.push(i as u32);
+        i += 1;
+    }
+    let mut j = 1;
+    while j <= ny {
+        per.push((j * w + nx) as u32);
+        j += 1;
+    }
+    let mut i = nx;
+    while i > 0 {
+        i -= 1;
+        per.push((ny * w + i) as u32);
+    }
+    let mut j = ny;
+    while j > 1 {
+        j -= 1;
+        per.push((j * w) as u32);
+    }
+    let zb = -fmax(height * rl(0.02), rl(1e-4));
+    let plen = per.len();
+    let mut bots: Vec<u32> = Vec::with_capacity(plen);
+    let mut k = 0;
+    while k < plen {
+        let p = *m.verts.at((*per.at(k)) as usize);
+        bots.push(m.add_vert(v3(p.x, p.y, zb)));
+        k += 1;
+    }
+    let mut k = 0;
+    while k < plen {
+        let nk = (k + 1) % plen;
+        m.faces.push(vec![per[k], bots[k], bots[nk], per[nk]]);
+        k += 1;
+    }
+    let mut bf: Vec<u32> = Vec::with_capacity(plen);
+    let mut k = plen;
+    while k > 0 {
+        k -= 1;
+        bf.push(bots[k]);
+    }
+    m.faces.push(bf);
+    m.smooth = rl(60.0);
+    m
+}
+
 pub fn make_terrain(sx: Real, sy: Real, height: Real, res: usize, seed: Real, oct: usize, ridged: Real, falloff: Real, feature: Real, flat: V3) -> Mesh {
     let long = fmax(sx, sy);
     let nx = fmax(rl(2.0), (res.f64() * sx / long).round()).to_usize();

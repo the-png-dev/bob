@@ -861,6 +861,7 @@ pub struct Scene {
     /// order of `tex` (their paths), then the environment.
     pub images: Vec<Img>,
     pub tex: Vec<String>,
+    pub images_loaded: bool,
 }
 
 impl Scene {
@@ -874,6 +875,7 @@ impl Scene {
             used: Vec::new(),
             images: Vec::new(),
             tex: Vec::new(),
+            images_loaded: false,
             last: String::new(),
             lights: Vec::new(),
             camera: Camera {
@@ -1897,6 +1899,15 @@ impl Interp {
         if let Some(v) = math_fn(name, &a)? {
             return Ok(v);
         }
+        // Imported meshes.
+        if is(name, "load") || is(name, "import") {
+            let path = a.word(0, "path", "");
+            if path.is_empty() {
+                return Err(st("load: a file path is required"));
+            }
+            let m = crate::cli::load_mesh(&path)?;
+            return Ok(mesh_val(place(m, &a)?));
+        }
         // Primitives.
         if let Some(m) = primitive(name, &a)? {
             return Ok(mesh_val(place(m, &a)?));
@@ -2202,6 +2213,8 @@ impl Interp {
             "color" => 16,
             "shader" => 17,
             "deform" => 18,
+            "tessellate" | "refine" => 19,
+            "displace" => 20,
             _ => return Ok(None),
         };
         let mut m = a.mesh(0, "part")?;
@@ -2378,6 +2391,23 @@ impl Interp {
                     ops::deform(&m, md, ax, ang, k, n, &pts)
                 }
             }
+            19 => {
+                let l = count_of(a, 1, "levels", rl(1.0), 0.0, 6.0)?;
+                ops::subdivide_linear(&m, l)
+            }
+            20 => {
+                let amount = a.num(1, "amount", rl(0.01))?;
+                let path = match a.kw("texture") {
+                    Some(Value::Str(s)) => st(s),
+                    _ => return Err(st("displace: texture=\"h.hdr\" is required")),
+                };
+                let axis = a.word(99, "axis", "normal");
+                if !is(&axis, "normal") && !is(&axis, "x") && !is(&axis, "y") && !is(&axis, "z") {
+                    return Err(st("displace: axis must be normal, x, y or z"));
+                }
+                let (iw, ih, data) = crate::cli::load_gray(&path)?;
+                ops::displace(&m, amount, &data, iw, ih, &axis)
+            }
             _ => m,
         }))
     }
@@ -2503,7 +2533,7 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
     };
     m.sss_color = a.vec3(99, "sss_color", m.sss_color)?;
     // A photo replaces the procedural pattern, untinted unless color= is given.
-    let ti = [tex_arg(a, "texture", tex, m.ti[0]), tex_arg(a, "rough_tex", tex, m.ti[1]), tex_arg(a, "bump_tex", tex, m.ti[2])];
+    let ti = [tex_arg(a, "texture", tex, m.ti[0]), tex_arg(a, "rough_tex", tex, m.ti[1]), tex_arg(a, "bump_tex", tex, m.ti[2]), tex_arg(a, "metal_tex", tex, m.ti[3]), tex_arg(a, "emit_tex", tex, m.ti[4]), tex_arg(a, "alpha_tex", tex, m.ti[5])];
     if ti != m.ti {
         m.set_shader("");
         if a.kw("color").is_none() {
@@ -2512,6 +2542,8 @@ fn apply_material(m: &mut Material, a: &Args, first: usize, tex: &mut Vec<String
         m.ti = ti;
     }
     m.tscale = fmax(a.num(99, "tscale", m.tscale)?, rl(1e-3));
+    m.tex_at = a.vec3(99, "tex_at", m.tex_at)?;
+    m.tex_rot = a.vec3(99, "tex_rot", m.tex_rot)?;
     Ok(known || !a.kw.is_empty())
 }
 
@@ -3199,9 +3231,15 @@ fn primitive(name: &str, a: &Args) -> Result<Option<Mesh>, String> {
             if sx <= rl(0.0) || sy <= rl(0.0) || h <= rl(0.0) || res < rl(2.0) || res > rl(2048.0) {
                 return Err(st("terrain: sizes and height must be positive, res 2..2048"));
             }
-            let oct = clamp(a.num(99, "octaves", rl(6.0))?, rl(1.0), rl(12.0)).to_usize();
             let flat = a.vec3(99, "flat", V3::zero())?;
-            make_terrain(sx, sy, h, res.to_usize(), a.num(99, "seed", rl(0.0))?, oct, a.num(99, "ridged", rl(0.0))?, a.num(99, "falloff", rl(0.0))?, a.num(99, "scale", rl(0.0))?, flat)
+            if let Some(Value::Str(path)) = a.kw("heightmap") {
+                let (iw, ih, data) = crate::cli::load_gray(path)?;
+                let falloff = a.num(99, "falloff", rl(0.0))?;
+                make_terrain_heightmap(sx, sy, h, res.to_usize(), &data, iw, ih, falloff, flat)
+            } else {
+                let oct = clamp(a.num(99, "octaves", rl(6.0))?, rl(1.0), rl(12.0)).to_usize();
+                make_terrain(sx, sy, h, res.to_usize(), a.num(99, "seed", rl(0.0))?, oct, a.num(99, "ridged", rl(0.0))?, a.num(99, "falloff", rl(0.0))?, a.num(99, "scale", rl(0.0))?, flat)
+            }
         }
         "text3d" | "text" => {
             let t = a.word(0, "text", "");
@@ -3482,10 +3520,13 @@ Shapes are centred on the origin; each takes at=(x,y,z) or a list (a copy at eac
  gear(teeth,module=1,h=1,pressure_angle=20,bore=0) (involute spur gear on z=0, tooth 0 on +x; two mesh at module*(z1+z2)/2)
  thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28) (screw thread from z=0 to pitch*turns)
  text3d("TEXT",size=0.5,depth=0.1) (block letters A-Z 0-9 - . _ : on z=0) loft(sections) sheet(rows,t=0.02,wrap_u=false) terrain(sx,sy,height): see sculta, scene
+ load("file.obj"|"file.stl"|"file.glb"): mesh imported from a file (glTF Y-up converted to Z-up, vertices welded); takes at=, rot=, z0=
 Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) array(n,step) radial(n,r=,axis=)
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  bevel(vertical|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers; vertical rounds a prism's inner corners too) fillet(same,segs=4)
  deform(bend|twist|taper,axis=z,angle=45,factor=0.5,subdivs=) deform(curve,path=[(x,y,z),...],axis=z,subdivs=) deform(lattice,corners=[8 pts in (x,y,z) bit order])
+ tessellate(levels): linear subdivision (no smoothing), useful before displace
+ displace(amount, texture="h.hdr", axis=normal|x|y|z): move vertices along their normal or an axis by amount * heightmap (0..1), projected on the bbox
  inst(part,at=[...],rot=,scale=,name=): copies as parts name_0, name_1, ... (name defaults to the part's)
  shell(t,open_top=true) solidify(t,offset=-1,open_top=false) offset(t) subsurf(levels,crease=0) smooth(angle=35) flat() units("mm") del("name") section(part,z) clearance(a,b) volume(p) bbox(p) print(...)
 Look: mat("preset") or mat(color=(r,g,b), metallic=, roughness=, transmission=, emissive=(r,g,b), emission=), more in materials
@@ -3508,7 +3549,8 @@ Example (a bracket, product shot):
 mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=, clearcoat=, sheen=, emissive=(r,g,b), emission=strength, alpha=)
  A preset is found by name (dark_steel is steel); any other name is plain. color(r,g,b,a) sets only the colour.
  shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale=, bump= (ripple: water streaks, bump=8)
- texture="wood.hdr", tscale=m, rough_tex=, bump_tex=: photo maps (.hdr; tools/totex.py converts photos) boxed on in world space, tscale m a tile; color= tints, bump= strength
+ texture="wood.hdr", tscale=m, rough_tex=, bump_tex=, metal_tex=, emit_tex=, alpha_tex=: photo maps (.hdr; tools/totex.py converts photos) boxed on in world space, tscale m a tile; color= tints, bump= strength; metal_tex/emit_tex/alpha_tex multiply metallic/emissive/alpha
+ tex_at=(x,y,z), tex_rot=(rx,ry,rz): place/orient the photo texture frame (degrees, Euler XYZ) so maps follow moved or rotated parts
  round=m: hard edges shade as if rounded over m metres (no geometry change); render(round=) sets it for every material
  wear=0..1: smudges and wiped patches; dirt=0..1: grime darkens crevices and inside corners
  subsurface=0..1, sss_radius=m|(r,g,b), sss_color=: light scatters inside (porcelain, marble, wax, skin); ceramic and marble use it
@@ -3523,6 +3565,7 @@ world(top=, horizon=, bottom=, color=, strength=, sun=(x,y,z), sun_strength=, su
 render(size=(w,h), spp=32, bounces=6, denoise=true, exposure=0, ground=true, view=iso|front|back|left|right|top, tonemap=aces|filmic|agx|none, studio=false, clamp=10, bloom=auto|0..1, round=m, lens=0..1, transparent=false)
  lens: vignetting, colour fringes, grain. transparent: RGBA PNG, alpha = coverage, no ground or sky backdrop (sky still lights). ground(color=, roughness=, shader=...)
 terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
+terrain(sx,sy,height,heightmap="h.hdr",res=128,falloff=,flat=): solid relief from a grayscale .hdr image (top of image at +y)
 @anim
 render(frames=1, fps=30) reruns the script each frame with t (seconds), frame (0..frames-1), frames and fps set (t=0 frame=0 frames=1 fps=30 otherwise)
  move anything with them: rot(0,0,90*t), camera((4*cos(t),4*sin(t),2),(0,0,0)), power=lerp(20,80,ease(t))

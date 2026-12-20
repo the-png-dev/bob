@@ -1,0 +1,568 @@
+// Lecteur glTF 2.0 binaire (.glb) : maillages triangulaires, hiérarchie de nœuds,
+// tampon binaire embarqué. Les matériaux/textures ne sont pas lus (on les applique
+// ensuite avec `mat(...)` dans le script Bob).
+//
+// Les coordonnées glTF (Y vers le haut) sont converties en repère Bob (Z vers le haut) :
+// (x, y, z)_glTF -> (x, -z, y)_Bob, rotation propre qui conserve l'orientation des faces.
+
+use crate::math::*;
+use crate::mesh::*;
+use crate::text::st;
+
+#[derive(Drop, Clone, Debug)]
+enum Jv {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Jv>),
+    Obj(Vec<(String, Jv)>),
+}
+
+impl Jv {
+    fn get(&self, key: &str) -> Option<&Jv> {
+        match self {
+            Jv::Obj(kv) => {
+                for (k, v) in kv {
+                    if k == key {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    fn num(&self) -> Option<f64> {
+        match self {
+            Jv::Num(x) => Some(*x),
+            _ => None,
+        }
+    }
+}
+
+fn arr<'a>(v: Option<&'a Jv>) -> &'a [Jv] {
+    match v {
+        Some(Jv::Arr(a)) => a.as_slice(),
+        _ => &[],
+    }
+}
+
+fn u32le(b: &[u8], i: usize) -> u32 {
+    if i + 4 > b.len() {
+        return 0;
+    }
+    (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+}
+
+fn f32le(b: &[u8], i: usize) -> f64 {
+    f32::from_bits(u32le(b, i)) as f64
+}
+
+struct Jp<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Jp<'a> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    fn peek(&self) -> u8 {
+        if self.i < self.b.len() {
+            self.b[self.i]
+        } else {
+            0
+        }
+    }
+    fn lit(&mut self, word: &[u8]) -> bool {
+        if self.i + word.len() <= self.b.len() && &self.b[self.i..self.i + word.len()] == word {
+            self.i += word.len();
+            true
+        } else {
+            false
+        }
+    }
+    fn string(&mut self) -> Result<String, String> {
+        if self.peek() != b'"' {
+            return Err(st("glb: expected a JSON string"));
+        }
+        self.i += 1;
+        let mut s = String::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' {
+                return Ok(s);
+            }
+            if c == b'\\' {
+                if self.i >= self.b.len() {
+                    break;
+                }
+                let e = self.b[self.i];
+                self.i += 1;
+                match e {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'b' => s.push('\u{8}'),
+                    b'f' => s.push('\u{c}'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    b'u' => {
+                        let mut v = 0u32;
+                        let mut k = 0;
+                        while k < 4 && self.i < self.b.len() {
+                            let h = self.b[self.i];
+                            self.i += 1;
+                            let d = if h >= b'0' && h <= b'9' {
+                                (h - b'0') as u32
+                            } else if h >= b'a' && h <= b'f' {
+                                (h - b'a' + 10) as u32
+                            } else if h >= b'A' && h <= b'F' {
+                                (h - b'A' + 10) as u32
+                            } else {
+                                0
+                            };
+                            v = v * 16 + d;
+                            if k < 3 {
+                                self.i += 0;
+                            }
+                            k += 1;
+                        }
+                        if let Some(ch) = std::char::from_u32(v) {
+                            s.push(ch);
+                        }
+                    }
+                    _ => s.push(e as char),
+                }
+            } else if c < 128 {
+                s.push(c as char);
+            } else {
+                let start = self.i - 1;
+                let len = if c >= 0xF0 {
+                    4
+                } else if c >= 0xE0 {
+                    3
+                } else if c >= 0xC0 {
+                    2
+                } else {
+                    1
+                };
+                while self.i < start + len && self.i < self.b.len() {
+                    self.i += 1;
+                }
+                if let Ok(t) = std::str::from_utf8(&self.b[start..self.i]) {
+                    s.push_str(t);
+                }
+            }
+        }
+        Err(st("glb: unterminated JSON string"))
+    }
+    fn number(&mut self) -> Result<Jv, String> {
+        let start = self.i;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if (c >= b'0' && c <= b'9') || c == b'-' || c == b'+' || c == b'.' || c == b'e' || c == b'E' {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+        let t = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| st("glb: bad JSON number"))?;
+        let x: f64 = t.parse().map_err(|_| cat!("glb: bad JSON number '", t, "'"))?;
+        Ok(Jv::Num(x))
+    }
+    fn value(&mut self) -> Result<Jv, String> {
+        self.ws();
+        match self.peek() {
+            b'{' => {
+                self.i += 1;
+                let mut kv: Vec<(String, Jv)> = Vec::new();
+                self.ws();
+                if self.peek() == b'}' {
+                    self.i += 1;
+                    return Ok(Jv::Obj(kv));
+                }
+                loop {
+                    self.ws();
+                    let k = self.string()?;
+                    self.ws();
+                    if self.peek() != b':' {
+                        return Err(st("glb: expected ':' in JSON object"));
+                    }
+                    self.i += 1;
+                    let v = self.value()?;
+                    kv.push((k, v));
+                    self.ws();
+                    let c = self.peek();
+                    if c == b',' {
+                        self.i += 1;
+                    } else if c == b'}' {
+                        self.i += 1;
+                        break;
+                    } else {
+                        return Err(st("glb: expected ',' or '}' in JSON object"));
+                    }
+                }
+                Ok(Jv::Obj(kv))
+            }
+            b'[' => {
+                self.i += 1;
+                let mut xs: Vec<Jv> = Vec::new();
+                self.ws();
+                if self.peek() == b']' {
+                    self.i += 1;
+                    return Ok(Jv::Arr(xs));
+                }
+                loop {
+                    let v = self.value()?;
+                    xs.push(v);
+                    self.ws();
+                    let c = self.peek();
+                    if c == b',' {
+                        self.i += 1;
+                    } else if c == b']' {
+                        self.i += 1;
+                        break;
+                    } else {
+                        return Err(st("glb: expected ',' or ']' in JSON array"));
+                    }
+                }
+                Ok(Jv::Arr(xs))
+            }
+            b'"' => Ok(Jv::Str(self.string()?)),
+            b't' => {
+                if self.lit(b"true") {
+                    Ok(Jv::Bool(true))
+                } else {
+                    Err(st("glb: bad JSON literal"))
+                }
+            }
+            b'f' => {
+                if self.lit(b"false") {
+                    Ok(Jv::Bool(false))
+                } else {
+                    Err(st("glb: bad JSON literal"))
+                }
+            }
+            b'n' => {
+                if self.lit(b"null") {
+                    Ok(Jv::Null)
+                } else {
+                    Err(st("glb: bad JSON literal"))
+                }
+            }
+            _ => self.number(),
+        }
+    }
+}
+
+struct Acc {
+    off: usize,
+    stride: usize,
+    count: usize,
+    ctype: usize,
+    comps: usize,
+}
+
+fn accessor(root: &Jv, bin: &[u8], ai: usize) -> Result<Acc, String> {
+    let accs = arr(root.get("accessors"));
+    if ai >= accs.len() {
+        return Err(st("glb: accessor index out of range"));
+    }
+    let a = &accs[ai];
+    let comps = match a.get("type") {
+        Some(Jv::Str(t)) => match t.as_str() {
+            "SCALAR" => 1,
+            "VEC2" => 2,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            "MAT2" => 4,
+            "MAT3" => 9,
+            "MAT4" => 16,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    if comps == 0 {
+        return Err(st("glb: unsupported accessor type"));
+    }
+    let ctype = a.get("componentType").and_then(|v| v.num()).unwrap_or(0.0) as usize;
+    let count = a.get("count").and_then(|v| v.num()).unwrap_or(0.0) as usize;
+    if a.get("sparse").is_some() {
+        return Err(st("glb: sparse accessors are not supported"));
+    }
+    let bv_i = match a.get("bufferView").and_then(|v| v.num()) {
+        Some(x) => x as usize,
+        None => return Err(st("glb: accessor without bufferView is not supported")),
+    };
+    let views = arr(root.get("bufferViews"));
+    if bv_i >= views.len() {
+        return Err(st("glb: bufferView index out of range"));
+    }
+    let bv = &views[bv_i];
+    let buf = bv.get("buffer").and_then(|v| v.num()).unwrap_or(0.0) as usize;
+    if buf != 0 {
+        return Err(st("glb: only the embedded binary buffer is supported"));
+    }
+    let voff = bv.get("byteOffset").and_then(|v| v.num()).unwrap_or(0.0) as usize;
+    let aoff = a.get("byteOffset").and_then(|v| v.num()).unwrap_or(0.0) as usize;
+    let csize = match ctype {
+        5120 | 5121 => 1,
+        5122 | 5123 => 2,
+        5125 | 5126 => 4,
+        _ => return Err(st("glb: unsupported component type")),
+    };
+    let tight = comps * csize;
+    let stride = match bv.get("byteStride").and_then(|v| v.num()) {
+        Some(x) if (x as usize) >= tight => x as usize,
+        _ => tight,
+    };
+    let off = voff + aoff;
+    let need = if count == 0 { 0 } else { off + stride * (count - 1) + tight };
+    if need > bin.len() {
+        return Err(st("glb: accessor runs past the binary chunk"));
+    }
+    Ok(Acc { off, stride, count, ctype, comps })
+}
+
+fn positions(root: &Jv, bin: &[u8], ai: usize) -> Result<Vec<V3>, String> {
+    let a = accessor(root, bin, ai)?;
+    if a.ctype != 5126 || a.comps != 3 {
+        return Err(st("glb: POSITION must be VEC3 float"));
+    }
+    let mut out: Vec<V3> = Vec::with_capacity(a.count);
+    let mut k = 0;
+    while k < a.count {
+        let o = a.off + k * a.stride;
+        out.push(v3(rl(f32le(bin, o)), rl(f32le(bin, o + 4)), rl(f32le(bin, o + 8))));
+        k += 1;
+    }
+    Ok(out)
+}
+
+fn indices(root: &Jv, bin: &[u8], ai: usize) -> Result<Vec<u32>, String> {
+    let a = accessor(root, bin, ai)?;
+    if a.comps != 1 {
+        return Err(st("glb: indices must be SCALAR"));
+    }
+    let mut out: Vec<u32> = Vec::with_capacity(a.count);
+    let mut k = 0;
+    while k < a.count {
+        let o = a.off + k * a.stride;
+        let v = match a.ctype {
+            5125 => u32le(bin, o),
+            5123 => (bin[o] as u32) | ((bin[o + 1] as u32) << 8),
+            5121 => bin[o] as u32,
+            _ => return Err(st("glb: indices must be unsigned integers")),
+        };
+        out.push(v);
+        k += 1;
+    }
+    Ok(out)
+}
+
+fn node_matrix(n: &Jv) -> Mat {
+    if let Some(Jv::Arr(a)) = n.get("matrix") {
+        if a.len() == 16 {
+            let v: Vec<Real> = a.iter().map(|x| rl(x.num().unwrap_or(0.0))).collect();
+            // glTF stocke les matrices en colonnes ; Mat est en lignes.
+            return Mat { m: [v[0], v[4], v[8], v[12], v[1], v[5], v[9], v[13], v[2], v[6], v[10], v[14]] };
+        }
+    }
+    let t = match n.get("translation") {
+        Some(Jv::Arr(a)) if a.len() >= 3 => v3(rl(a[0].num().unwrap_or(0.0)), rl(a[1].num().unwrap_or(0.0)), rl(a[2].num().unwrap_or(0.0))),
+        _ => V3::zero(),
+    };
+    let s = match n.get("scale") {
+        Some(Jv::Arr(a)) if a.len() >= 3 => v3(rl(a[0].num().unwrap_or(1.0)), rl(a[1].num().unwrap_or(1.0)), rl(a[2].num().unwrap_or(1.0))),
+        _ => vf(1.0, 1.0, 1.0),
+    };
+    let q = match n.get("rotation") {
+        Some(Jv::Arr(a)) if a.len() >= 4 => [
+            rl(a[0].num().unwrap_or(0.0)),
+            rl(a[1].num().unwrap_or(0.0)),
+            rl(a[2].num().unwrap_or(0.0)),
+            rl(a[3].num().unwrap_or(1.0)),
+        ],
+        _ => [rl(0.0), rl(0.0), rl(0.0), rl(1.0)],
+    };
+    let ql = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let (x, y, z, w) = if ql > rl(1e-12) {
+        (q[0] / ql, q[1] / ql, q[2] / ql, q[3] / ql)
+    } else {
+        (rl(0.0), rl(0.0), rl(0.0), rl(1.0))
+    };
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    let rs = Mat {
+        m: [
+            (1.0 - 2.0 * (yy + zz)) * s.x, 2.0 * (xy - wz) * s.x, 2.0 * (xz + wy) * s.x, rl(0.0),
+            2.0 * (xy + wz) * s.y, (1.0 - 2.0 * (xx + zz)) * s.y, 2.0 * (yz - wx) * s.y, rl(0.0),
+            2.0 * (xz - wy) * s.z, 2.0 * (yz + wx) * s.z, (1.0 - 2.0 * (xx + yy)) * s.z, rl(0.0),
+        ],
+    };
+    Mat::translate(t).mul(&rs)
+}
+
+fn load_node(root: &Jv, bin: &[u8], meshes: &[Jv], nodes: &[Jv], ni: usize, parent: &Mat, out: &mut Mesh, depth: usize) -> Result<(), String> {
+    if ni >= nodes.len() {
+        return Err(st("glb: node index out of range"));
+    }
+    if depth > 64 {
+        return Err(st("glb: node hierarchy too deep"));
+    }
+    let n = &nodes[ni];
+    let world = parent.mul(&node_matrix(n));
+    if let Some(mi) = n.get("mesh").and_then(|v| v.num()) {
+        let mi = mi as usize;
+        if mi >= meshes.len() {
+            return Err(st("glb: mesh index out of range"));
+        }
+        for p in arr(meshes[mi].get("primitives")) {
+            let mode = p.get("mode").and_then(|v| v.num()).unwrap_or(4.0) as usize;
+            if mode != 4 {
+                return Err(cat!("glb: primitive mode ", mode, " is not TRIANGLES (4)"));
+            }
+            let pos_i = match p.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.num()) {
+                Some(x) => x as usize,
+                None => continue,
+            };
+            let pos = positions(root, bin, pos_i)?;
+            let idx = match p.get("indices").and_then(|v| v.num()) {
+                Some(x) => indices(root, bin, x as usize)?,
+                None => {
+                    let mut v: Vec<u32> = Vec::with_capacity(pos.len());
+                    let mut k = 0;
+                    while k < pos.len() {
+                        v.push(k as u32);
+                        k += 1;
+                    }
+                    v
+                }
+            };
+            let base = out.verts.len() as u32;
+            for pt in &pos {
+                let q = world.point(*pt);
+                // glTF Y-up -> Bob Z-up.
+                out.add_vert(v3(q.x, -q.z, q.y));
+            }
+            let mut k = 0;
+            while k + 2 < idx.len() {
+                let a = idx[k] as usize;
+                let b = idx[k + 1] as usize;
+                let c = idx[k + 2] as usize;
+                if a >= pos.len() || b >= pos.len() || c >= pos.len() {
+                    return Err(st("glb: a triangle index is out of range"));
+                }
+                out.faces.push(vec![base + a as u32, base + b as u32, base + c as u32]);
+                k += 3;
+            }
+        }
+    }
+    for c in arr(n.get("children")) {
+        if let Some(k) = c.num() {
+            load_node(root, bin, meshes, nodes, k as usize, &world, out, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Construit un maillage Bob depuis les octets d'un fichier `.glb`.
+pub fn load(data: &[u8]) -> Result<Mesh, String> {
+    if data.len() < 20 || &data[0..4] != b"glTF" {
+        return Err(st("glb: not a binary glTF file"));
+    }
+    let ver = u32le(data, 4);
+    if ver != 2 {
+        return Err(cat!("glb: unsupported glTF version ", ver));
+    }
+    let total = (u32le(data, 8) as usize).min(data.len());
+    let mut i = 12;
+    let mut json: Option<(usize, usize)> = None;
+    let mut bin: &[u8] = &data[0..0];
+    while i + 8 <= total {
+        let clen = u32le(data, i) as usize;
+        let ctype = u32le(data, i + 4);
+        let s = i + 8;
+        let e = (s + clen).min(total);
+        if ctype == 0x4E4F534A && json.is_none() {
+            json = Some((s, e));
+        } else if ctype == 0x004E4942 {
+            bin = &data[s..e];
+        }
+        let mut next = s + clen;
+        if next % 4 != 0 {
+            next += 4 - next % 4;
+        }
+        if next <= i {
+            break;
+        }
+        i = next;
+    }
+    let (js, je) = match json {
+        Some(x) => x,
+        None => return Err(st("glb: missing JSON chunk")),
+    };
+    let txt = std::str::from_utf8(&data[js..je]).map_err(|_| st("glb: JSON chunk is not valid UTF-8"))?;
+    let mut jp = Jp { b: txt.as_bytes(), i: 0 };
+    let root = jp.value()?;
+    let meshes = arr(root.get("meshes"));
+    let nodes = arr(root.get("nodes"));
+    let scenes = arr(root.get("scenes"));
+    let mut roots: Vec<usize> = Vec::new();
+    if !scenes.is_empty() {
+        let si = root.get("scene").and_then(|v| v.num()).unwrap_or(0.0) as usize;
+        let si = if si < scenes.len() { si } else { 0 };
+        for v in arr(scenes[si].get("nodes")) {
+            if let Some(k) = v.num() {
+                roots.push(k as usize);
+            }
+        }
+    }
+    if roots.is_empty() {
+        let mut child = vec![false; nodes.len()];
+        for n in nodes {
+            for c in arr(n.get("children")) {
+                if let Some(k) = c.num() {
+                    let k = k as usize;
+                    if k < child.len() {
+                        child[k] = true;
+                    }
+                }
+            }
+        }
+        let mut k = 0;
+        while k < nodes.len() {
+            if !child[k] {
+                roots.push(k);
+            }
+            k += 1;
+        }
+    }
+    let mut m = Mesh::new();
+    for r in roots {
+        load_node(&root, bin, meshes, nodes, r, &Mat::ident(), &mut m, 0)?;
+    }
+    if m.verts.is_empty() {
+        return Err(st("glb: no triangle mesh found"));
+    }
+    for v in &m.verts {
+        if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+            return Err(st("glb: vertex coordinates must be finite"));
+        }
+    }
+    let (lo, hi) = m.bbox();
+    weld(&mut m, rl(1e-6) * fmax(rl(1.0), hi.sub(lo).len()));
+    Ok(m)
+}
